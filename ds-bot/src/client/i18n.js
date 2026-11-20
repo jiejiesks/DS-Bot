@@ -992,6 +992,10 @@ const ZH = {
   'Deleted group': '已删除群聊',
   "Couldn't delete the group": '没能删除群聊',
   'Posted in': '已发到',
+  'Texted you: {text}': '已发给你：{text}',
+  'Sent you a file: {name}': '已发给你文件：{name}',
+  'Sending a file': '正在发送文件',
+  'Check-in time': '主动问候时间到',
   "Couldn't post in the group": '没能在群里发言',
   Read: '已读取',
 

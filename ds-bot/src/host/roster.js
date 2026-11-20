@@ -454,6 +454,8 @@ export function install(rt) {
     }
     if (flag === true) bot.private = true
     else if (flag === false) delete bot.private
+    if (patch.checkIn === true) bot.checkIn = true
+    else if (patch.checkIn === false) delete bot.checkIn
     if (patch.section !== undefined || patch.sectionId !== undefined) {
       const nextSecId = id === state.mainBotIds[0] ? null : resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
       if (nextSecId === null || nextSecId === undefined) delete bot.sectionId

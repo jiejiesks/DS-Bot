@@ -124,6 +124,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: update check',
     'effect ds-bot: dsh update install',
     'on session/event',
+    'effect ds-bot: check-in',
+    'on session/event',
     'effect ds-bot: mobile room signals',
     'on agent/status',
     'on session/event',

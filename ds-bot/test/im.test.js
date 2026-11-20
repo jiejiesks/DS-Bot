@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -64,9 +65,10 @@ const TEAM = () => ({
   revision: 0,
 })
 
-async function start({ platform = 'telegram', adapter, seed, services = {} } = {}) {
+async function start({ platform = 'telegram', adapter, seed, services = {}, config = {}, files = {} } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-im-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed ?? TEAM()))
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(home, name), JSON.stringify(content))
   const ctx = fakeContext({ services })
   const prompts = []
   const agents = new Map()
@@ -94,7 +96,7 @@ async function start({ platform = 'telegram', adapter, seed, services = {} } = {
   const fake = adapter ?? fakeAdapter()
   const real = adapters[platform]
   adapters[platform] = fake
-  const rt = createRuntime(ctx, { home })
+  const rt = createRuntime(ctx, { home, ...config })
   const emitEvent = (sessionId, type, data) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
@@ -2061,4 +2063,374 @@ test('a failed update keeps the network reason and redacts a secret as it appear
     assert.ok(!error.message.includes('new%2Btok%2F1'), 'the encoded token is redacted')
     return true
   })
+})
+
+// message_user: a Bot texts its paired user unasked, within the day's limits.
+const textUser = (s, text, id = 'a') => s.rt.teamTools.find(def => def.name === 'message_user').execute({ text }, { agent: { id } })
+const pairU1 = async (s) => {
+  const conn = await add(s)
+  s.rt.state.im.connections[conn.id].paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  await dm(s, 'u1', 'hi')
+  return conn
+}
+// A turn that DS Bot's check-in started: only these are held to message_user's limits.
+const checkInTurn = s => s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'checkin' }, content: [{ type: 'text', text: '[Check-in]' }] })
+const clockAt = (t, hour, minute = 0) => t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 19, hour, minute).getTime() })
+
+test('message_user texts the paired direct chat of its Bot when no chat asked for the turn', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  const before = s.fake.sent.length
+  assert.match(await textUser(s, 'How did the interview go?'), /^Sent/)
+  await s.flush()
+  assert.equal(s.fake.sent.length, before + 1)
+  assert.equal(s.fake.sent.at(-1).text, 'How did the interview go?')
+  assert.equal(s.fake.sent.at(-1).chat.key, 'dm-u1')
+})
+
+test('message_user does not answer a turn that a chat asked for', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  s.imTurn('a')
+  const before = s.fake.sent.length
+  assert.match(await textUser(s, 'again'), /already answers the user/)
+  await s.flush()
+  assert.equal(s.fake.sent.length, before)
+})
+
+test('message_user in a check-in stays quiet at night and says when to try again', async (t) => {
+  clockAt(t, 2)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  checkInTurn(s)
+  const before = s.fake.sent.length
+  assert.match(await textUser(s, 'good morning'), /quiet hours \(23:00-08:00/)
+  await s.flush()
+  assert.equal(s.fake.sent.length, before)
+  t.mock.timers.setTime(new Date(2026, 10, 19, 9).getTime())
+  assert.match(await textUser(s, 'good morning'), /^Sent/)
+})
+
+test('message_user in a check-in spaces messages out and stops at the daily limit', async (t) => {
+  clockAt(t, 10)
+  const s = await start({ config: { proactive: { perDay: 2 } } })
+  t.after(s.stop)
+  await pairU1(s)
+  checkInTurn(s)
+  assert.match(await textUser(s, 'one'), /^Sent/)
+  assert.match(await textUser(s, 'two'), /a moment ago/)
+  t.mock.timers.setTime(new Date(2026, 10, 19, 11).getTime())
+  assert.match(await textUser(s, 'two'), /^Sent/)
+  t.mock.timers.setTime(new Date(2026, 10, 19, 13).getTime())
+  assert.match(await textUser(s, 'three'), /the limit/)
+  t.mock.timers.setTime(new Date(2026, 10, 20, 10).getTime())
+  assert.match(await textUser(s, 'three'), /^Sent/)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.filter(entry => ['one', 'two', 'three'].includes(entry.text)).map(entry => entry.text), ['one', 'two', 'three'])
+})
+
+test('message_user allows more a day on a weekend', async (t) => {
+  const texted = async (day) => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, day, 9).getTime() })
+    const s = await start()
+    t.after(s.stop)
+    await pairU1(s)
+    checkInTurn(s)
+    let sent = 0
+    for (let hour = 9; hour < 20; hour += 1) {
+      t.mock.timers.setTime(new Date(2026, 10, day, hour).getTime())
+      if (/^Sent/.test(await textUser(s, `at ${hour}`))) sent += 1
+    }
+    return sent
+  }
+  assert.equal(await texted(20), 5)
+  t.mock.timers.reset()
+  assert.equal(await texted(21), 8)
+})
+
+const filePlace = (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-file-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return name => join(dir, name)
+}
+const sendFileTool = (s, path, id = 'a') => s.rt.teamTools.find(def => def.name === 'send_file').execute({ path }, { agent: { id } })
+
+test('send_file queues the file for the paired chat when the platform can carry it', async (t) => {
+  const place = filePlace(t)
+  clockAt(t, 12)
+  const s = await start({ adapter: Object.assign(fakeAdapter(), { media: true }) })
+  t.after(s.stop)
+  await pairU1(s)
+  const file = place('hello.mp3')
+  await writeFile(file, 'audio')
+  const before = s.fake.sent.length
+  assert.match(await sendFileTool(s, file), /^Sent hello.mp3/)
+  await s.flush()
+  assert.equal(s.fake.sent.length, before + 1)
+  assert.equal(s.fake.sent.at(-1).media.name, 'hello.mp3')
+})
+
+test('send_file says so when the chat app cannot carry files, and refuses missing or empty files', async (t) => {
+  const place = filePlace(t)
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  assert.match(await sendFileTool(s, place('nope.mp3')), /There is no file/)
+  const plain = place('plain.mp3')
+  await writeFile(plain, 'audio')
+  assert.match(await sendFileTool(s, plain), /cannot receive files/)
+  const empty = place('empty.mp3')
+  await writeFile(empty, '')
+  assert.match(await sendFileTool(s, empty), /empty/)
+})
+
+test('send_file is not sent in a check-in', async (t) => {
+  const place = filePlace(t)
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  const file = place('hello.mp3')
+  await writeFile(file, 'audio')
+  checkInTurn(s)
+  assert.match(await sendFileTool(s, file), /not sent in a check-in/)
+})
+
+test('message_user writes its count to the connection file', async (t) => {
+  clockAt(t, 10)
+  const s = await start({ config: { proactive: { perDay: 1 } } })
+  t.after(s.stop)
+  const conn = await pairU1(s)
+  checkInTurn(s)
+  assert.match(await textUser(s, 'one'), /^Sent/)
+  await s.flush()
+  await delay(450)
+  const runtime = await readFile(join(s.home, 'im', `${conn.id}.json`), 'utf8')
+  assert.equal(JSON.parse(runtime).proactive['dm-u1'].count, 1)
+})
+
+test('message_user from a scheduled turn or finished work is not held to the limits', async (t) => {
+  clockAt(t, 2)
+  const s = await start({ config: { proactive: { perDay: 1 } } })
+  t.after(s.stop)
+  await pairU1(s)
+  s.emitEvent('a', 'user/message', { source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]' }] })
+  const before = s.fake.sent.length
+  for (const line of ['one', 'two', 'three']) assert.match(await textUser(s, line), /^Sent/)
+  await s.flush()
+  assert.equal(s.fake.sent.length, before + 3)
+})
+
+test('the limits end with the check-in turn', async (t) => {
+  clockAt(t, 2)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  checkInTurn(s)
+  assert.match(await textUser(s, 'now'), /quiet hours/)
+  s.emitEvent('a', 'turn/end', {})
+  assert.match(await textUser(s, 'now'), /^Sent/)
+})
+
+test('message_user sends nothing when no paired user chats with this Bot', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  assert.match(await textUser(s, 'hello'), /no chat app connected/)
+  const conn = await add(s)
+  s.rt.state.im.connections[conn.id].paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await dm(s, 'u1', 'hi')
+  s.rt.state.im.connections[conn.id].paired = []
+  assert.match(await textUser(s, 'hello'), /no chat app connected/)
+  assert.match(await textUser(s, 'hello', 'b'), /no chat app connected/)
+})
+
+test('message_user refuses an empty or very long message', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await pairU1(s)
+  assert.match(await textUser(s, '   '), /Write the message/)
+  assert.match(await textUser(s, 'x'.repeat(601)), /Too long/)
+})
+
+// Check-ins: DS Bot wakes an opted-in Bot after the user has been quiet for a while.
+const checkIn = async (t, { hour = 12, files, config } = {}) => {
+  clockAt(t, hour)
+  t.mock.method(Math, 'random', () => 0.99)
+  const s = await start({ files, config })
+  t.after(s.stop)
+  await pairU1(s)
+  await s.rt.load()
+  s.rt.state.bots.a.checkIn = true
+  return s
+}
+const later = (t, hours) => t.mock.timers.setTime(Date.now() + hours * 3_600_000)
+const woken = s => s.agentOf('a').followed ?? 0
+
+test('a check-in wakes an opted-in Bot after the user has been quiet', async (t) => {
+  const s = await checkIn(t)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0, 'the user wrote a moment ago')
+  later(t, 4)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+  assert.match(s.agentOf('a').lastFollowup.content[0].text, /^\[Check-in · nobody wrote to you/)
+  assert.match(s.agentOf('a').lastFollowup.content[0].text, /message_user/)
+})
+
+test('a check-in leaves a Bot that did not opt in alone', async (t) => {
+  const s = await checkIn(t)
+  delete s.rt.state.bots.a.checkIn
+  later(t, 7)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0)
+})
+
+test('a message from the user starts the quiet time again', async (t) => {
+  const s = await checkIn(t)
+  later(t, 4)
+  s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] })
+  later(t, 2)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0)
+  t.mock.timers.setTime(new Date(2026, 10, 20, 9).getTime())
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+})
+
+test('a check-in is spaced out and never at night', async (t) => {
+  const s = await checkIn(t)
+  later(t, 4)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+  later(t, 2)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1, 'the next wake is hours away')
+  t.mock.timers.setTime(new Date(2026, 10, 21, 2).getTime())
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1, 'quiet hours')
+  t.mock.timers.setTime(new Date(2026, 10, 21, 12).getTime())
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 2)
+})
+
+test('a check-in waits less on a weekend than on a weekday', async (t) => {
+  const saturday = hour => new Date(2026, 10, 21, hour).getTime()
+  const s = await checkIn(t, { files: { 'check-in.json': { bots: { a: { wrote: saturday(8), roll: 0.5 } } } } })
+  t.mock.timers.setTime(saturday(9))
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0, 'one hour is under the weekend range')
+  t.mock.timers.setTime(saturday(10))
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1, 'two hours is over 1.5')
+})
+
+test('a check-in waits longer on a weekday', async (t) => {
+  const friday = hour => new Date(2026, 10, 20, hour).getTime()
+  const s = await checkIn(t, { files: { 'check-in.json': { bots: { a: { wrote: friday(8), roll: 0.5 } } } } })
+  t.mock.timers.setTime(friday(10))
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0, 'two hours is under the weekday 2.5')
+  t.mock.timers.setTime(friday(11))
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+})
+
+test('the wait is drawn from the configured range', async (t) => {
+  const wrote = new Date(2026, 10, 19, 9).getTime()
+  const s = await checkIn(t, { files: { 'check-in.json': { bots: { a: { wrote, roll: 0 } } } }, config: { proactive: { checkInWeekdayHours: [4, 6] } } })
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0, 'three hours is under the configured four')
+  later(t, 1.5)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+})
+
+test('a check-in needs a paired chat to reach', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  await s.rt.load()
+  s.rt.state.bots.a.checkIn = true
+  later(t, 7)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0)
+})
+
+test('check_in is set and cleared through updateBot', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await s.rt.load()
+  await s.rt.updateBot('a', { checkIn: true })
+  assert.equal(s.rt.state.bots.a.checkIn, true)
+  await s.rt.updateBot('a', { checkIn: false })
+  assert.equal(s.rt.state.bots.a.checkIn, undefined)
+})
+
+test('a restart keeps when the user last wrote', async (t) => {
+  const wrote = new Date(2026, 10, 19, 11).getTime()
+  const s = await checkIn(t, { files: { 'check-in.json': { bots: { a: { wrote } } } } })
+  later(t, 2.5)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1, 'three and a half hours since the saved time')
+})
+
+test('a restart keeps when the Bot was last woken', async (t) => {
+  const bots = { a: { wrote: new Date(2026, 10, 19, 8).getTime(), wokeAt: new Date(2026, 10, 19, 11).getTime(), roll: 0.5 } }
+  const s = await checkIn(t, { files: { 'check-in.json': { bots } } })
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 0, 'woken an hour ago')
+  later(t, 2.5)
+  await s.rt.checkInTick()
+  assert.equal(woken(s), 1)
+})
+
+test('a wake and the last message are written to the check-in file', async (t) => {
+  const s = await checkIn(t)
+  s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] })
+  later(t, 4)
+  await s.rt.checkInTick()
+  s.rt.checkInSave()
+  const saved = JSON.parse(await readFile(join(s.home, 'check-in.json'), 'utf8')).bots.a
+  assert.equal(Number.isFinite(saved.wrote), true)
+  assert.equal(Number.isFinite(saved.wokeAt), true)
+  assert.equal(woken(s), 1)
+})
+
+test('a chat saved before senders were kept is claimed by the one paired user', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  const conn = await pairU1(s)
+  const chat = s.rt.state.im.connections[conn.id].chats['dm-u1']
+  delete chat.senderId
+  await s.rt.save()
+  await s.flush()
+  assert.equal(chat.senderId, 'u1')
+})
+
+test('a chat without a sender stays unclaimed when more than one user or chat could own it', async (t) => {
+  clockAt(t, 12)
+  const s = await start()
+  t.after(s.stop)
+  const conn = await pairU1(s)
+  const one = s.rt.state.im.connections[conn.id]
+  delete one.chats['dm-u1'].senderId
+  one.paired.push({ id: 'u2', name: 'U2', at: 2 })
+  await s.rt.save()
+  await s.flush()
+  assert.equal(one.chats['dm-u1'].senderId, undefined, 'two paired users')
+  one.paired.pop()
+  one.chats['dm-u3'] = { kind: 'direct', title: 'u3', at: 3 }
+  await s.rt.save()
+  await s.flush()
+  assert.equal(one.chats['dm-u1'].senderId, undefined, 'two direct chats')
 })

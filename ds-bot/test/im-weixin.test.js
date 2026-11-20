@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { createDecipheriv } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import weixin from '../src/host/im/platforms/weixin.js'
 
@@ -164,6 +168,68 @@ test('send goes through sendmessage with the stored context_token, chunked at th
   assert.equal(sends[0].params.msg.context_token, 'tok-u1')
   assert.equal(sends[0].params.msg.item_list[0].type, 1)
   assert.ok(messageId.startsWith('ds-bot-'))
+})
+
+// A file or picture goes up to the CDN encrypted, then is named in a sendmessage item.
+const mediaSend = async (t, name, bytes, upload = { upload_full_url: 'https://cdn.test/upload?p=1' }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wx-media-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, name)
+  await writeFile(path, bytes)
+  const fake = await fakeIlink()
+  const uploads = []
+  const base = env(fake, { cursor: 'c1', contextTokens: { u1: 'tok-u1' } })
+  base.fetch = async (url, init) => {
+    if (!/^https:\/\/(cdn\.test|novac2c\.cdn\.weixin\.qq\.com)\//.test(String(url))) return globalThis.fetch(url, init)
+    uploads.push({ url: String(url), body: Buffer.from(init.body) })
+    return new Response('', { status: 200, headers: { 'x-encrypted-param': 'download-param' } })
+  }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  fake.replies['/ilink/bot/getuploadurl'] = upload
+  const handle = weixin.connect(FIELDS, base, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  return { fake, handle, uploads, path }
+}
+
+test('send uploads a picture encrypted and sends it as an image item', async (t) => {
+  const bytes = Buffer.from('not really a png but bytes')
+  const { fake, handle, uploads, path } = await mediaSend(t, 'cat.png', bytes)
+  const { messageId } = await handle.send({ key: 'u1', kind: 'direct' }, { text: '', media: { path, name: 'cat.png' } })
+  assert.ok(messageId.startsWith('ds-bot-'))
+  const slot = fake.calls.find(call => call.path === '/ilink/bot/getuploadurl').params
+  assert.equal(slot.media_type, 1)
+  assert.equal(slot.to_user_id, 'u1')
+  assert.equal(slot.rawsize, bytes.length)
+  assert.equal(slot.filesize, uploads[0].body.length)
+  assert.equal(uploads[0].body.length % 16, 0)
+  const decipher = createDecipheriv('aes-128-ecb', Buffer.from(slot.aeskey, 'hex'), null)
+  assert.deepEqual(Buffer.concat([decipher.update(uploads[0].body), decipher.final()]), bytes)
+  const sent = fake.calls.filter(call => call.path === '/ilink/bot/sendmessage')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].params.msg.context_token, 'tok-u1')
+  const item = sent[0].params.msg.item_list[0]
+  assert.equal(item.type, 2)
+  assert.equal(item.image_item.media.encrypt_query_param, 'download-param')
+  assert.equal(Buffer.from(item.image_item.media.aes_key, 'base64').toString(), slot.aeskey)
+})
+
+test('send uploads any other file as a file item with its name and size', async (t) => {
+  const { fake, handle, uploads, path } = await mediaSend(t, 'hello.mp3', Buffer.from('audio bytes'), { upload_param: 'abc/def' })
+  await handle.send({ key: 'u1', kind: 'direct' }, { media: { path, name: 'hello.mp3' } })
+  assert.equal(fake.calls.find(call => call.path === '/ilink/bot/getuploadurl').params.media_type, 3)
+  assert.equal(uploads[0].url, 'https://novac2c.cdn.weixin.qq.com/c2c/upload?encrypted_query_param=abc%2Fdef&filekey=' + new URL(uploads[0].url).searchParams.get('filekey'))
+  const item = fake.calls.find(call => call.path === '/ilink/bot/sendmessage').params.msg.item_list[0]
+  assert.equal(item.type, 4)
+  assert.equal(item.file_item.file_name, 'hello.mp3')
+  assert.equal(item.file_item.len, String('audio bytes'.length))
+})
+
+test('a refused upload address is a permanent failure and nothing is sent', async (t) => {
+  const { fake, handle, path } = await mediaSend(t, 'hello.mp3', Buffer.from('x'), { ret: -1, errmsg: 'no quota' })
+  await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { media: { path, name: 'hello.mp3' } }),
+    error => error.permanent === true && /no quota/.test(error.message))
+  assert.equal(fake.calls.some(call => call.path === '/ilink/bot/sendmessage'), false)
 })
 
 test('a refused send is permanent, and the auth header carries the token', async (t) => {

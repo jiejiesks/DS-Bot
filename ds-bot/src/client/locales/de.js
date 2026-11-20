@@ -987,6 +987,10 @@ export const DE = {
   "Couldn't delete the group": 'Gruppenchat konnte nicht gelöscht werden',
   'Posted in': 'Veröffentlicht in',
   "Couldn't post in the group": 'Beitrag in der Gruppe fehlgeschlagen',
+  'Texted you: {text}': 'Dir geschrieben: {text}',
+  'Sent you a file: {name}': 'Dir eine Datei geschickt: {name}',
+  'Sending a file': 'Datei wird gesendet',
+  'Check-in time': 'Zeit für eine Meldung',
   Read: 'Gelesen',
 
   // Questions

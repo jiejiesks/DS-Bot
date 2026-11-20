@@ -987,6 +987,10 @@ export const ES = {
   "Couldn't delete the group": 'No se pudo eliminar el grupo',
   'Posted in': 'Publicado en',
   "Couldn't post in the group": 'No se pudo publicar en el grupo',
+  'Texted you: {text}': 'Te envió un mensaje: {text}',
+  'Sent you a file: {name}': 'Te envió un archivo: {name}',
+  'Sending a file': 'Enviando un archivo',
+  'Check-in time': 'Hora de saludar',
   Read: 'Leído',
 
   // Questions

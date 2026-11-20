@@ -1,6 +1,9 @@
 // Team tools: the roster, bot-to-bot messages, group chat settings and posts, and the
 // question and view cards. Group rounds and reading chats are in groups.js.
 import { randomUUID } from 'node:crypto'
+import { stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
 import { COLORS, EXTRA_COLORS, MESSAGE_INLINE_MAX, ROOM_MODES, SOURCE_KIND, TEXT_KEPT } from './constants.js'
@@ -49,6 +52,8 @@ const AVATAR_PARAM = {
   description: 'Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized.',
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
+const USER_TEXT_MAX = 600
+const SEND_FILE_MAX = 20 * 1024 * 1024
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -464,6 +469,7 @@ export function install(rt) {
       effort: { type: 'string', description: 'Thinking level for the Bot\'s model, as list_bot_models shows; an empty string returns to the model\'s default' },
       work_dir: { ...WORK_DIR_PARAM, description: `${WORK_DIR_PARAM.description}; an empty string returns it to the team workspace` },
       section: { ...SECTION_PARAM, description: `${SECTION_PARAM.description}; an empty string removes the Bot from its section (Main Bot only)` },
+      check_in: { type: 'boolean', description: 'Whether the Bot may reach out to the user now and then in their chat app when they have been quiet for a while. Only when the user asks for it' },
     },
     output,
     async execute(args, exec) {
@@ -488,7 +494,7 @@ export function install(rt) {
         // does: setting one keeps a custom character, and clearing removes only the image.
         // They are read here, after the waits above, so a change made meanwhile stays.
         const avatar = image === undefined ? undefined : { ...rt.botOf(bot.id)?.avatar, image }
-        const next = await rt.updateBot(bot.id, { name: newName, role, instructions, color, ...(avatar !== undefined ? { avatar } : {}), ...(model ? { model } : {}), ...(effort === undefined ? {} : { effort }), ...(section === undefined ? {} : { section }), ...(moving ? { workDir: workDir ?? '' } : {}) }, self, exec.agent?.id)
+        const next = await rt.updateBot(bot.id, { name: newName, role, instructions, color, ...(avatar !== undefined ? { avatar } : {}), ...(model ? { model } : {}), ...(effort === undefined ? {} : { effort }), ...(section === undefined ? {} : { section }), ...(typeof args.check_in === 'boolean' ? { checkIn: args.check_in } : {}), ...(moving ? { workDir: workDir ?? '' } : {}) }, self, exec.agent?.id)
         if (!moving) return `Updated ${next.name}.`
         const folder = workDir ?? 'the team workspace'
         return bot.id === caller.id ? `Updated ${next.name}. From your next step on, you work in ${folder}.` : `Updated ${next.name}. It now works in ${folder}.`
@@ -889,6 +895,59 @@ export function install(rt) {
       rt.cardShown?.(id, 'question', state.questions[id].question)
       exec.concludeTurn?.()
       return 'The card is on screen; the user\'s answer arrives as their next message.'
+    },
+  }))
+
+  // The one way a Bot starts a message in IM itself. Replies still follow the chat that
+  // asked (im/index.js, "reply origin"); this is for the turns that have none: a
+  // follow-up the Bot scheduled, work that finished while the user was away.
+  rt.teamTools.push(defineTool({
+    name: 'message_user',
+    description: 'Text the user in their chat app (IM), unasked. Use it when something is worth telling them that they did not just ask for: a follow-up you scheduled yourself, or work that finished while they were away. Never use it to answer a message: a reply to a message that came from the chat app already goes back there. One short message per occasion, written like a friend texting. When DS Bot woke you with a check-in, it is limited per day, spaced out, and held back at night; staying silent is always fine.',
+    parameters: {
+      text: { type: 'string', required: true, description: `The message, at most ${USER_TEXT_MAX} characters` },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const id = exec.agent?.id
+      if (rt.groupOwners.has(id)) return 'message_user only works in your own chat, not in a group. Post in the group instead.'
+      const botId = rt.chatOwners.get(id)
+      if (botId === undefined) return 'Only Bots on the team can use message_user.'
+      const body = String(args.text ?? '').trim()
+      if (body === '') return 'Write the message.'
+      if (body.length > USER_TEXT_MAX) return `Too long: at most ${USER_TEXT_MAX} characters. Say the one thing that matters.`
+      return await rt.textUser(id, botId, body)
+    },
+  }))
+
+  // A file or picture for the user's chat app. Unlike message_user it may answer a chat's
+  // message: the chat app only carries text in a reply, so a file has to be sent on its own.
+  rt.teamTools.push(defineTool({
+    name: 'send_file',
+    description: 'Send the user a file or picture in their chat app (IM), such as a picture you made or an audio file. Pass the path of a file in your folder (a full path, or one relative to your working folder). Pictures arrive as pictures, anything else as a file. It goes to the chat that asked, or to the user\'s chat app when nobody asked. Write what the file is in your reply; a path in a chat message is not a link there.',
+    parameters: {
+      path: { type: 'string', required: true, description: 'Full path of the file, or one relative to your working folder; at most 20 MB' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const id = exec.agent?.id
+      if (rt.groupOwners.has(id)) return 'send_file only works in your own chat, not in a group.'
+      const botId = rt.chatOwners.get(id)
+      if (botId === undefined) return 'Only Bots on the team can use send_file.'
+      const given = unquote(String(args.path ?? ''))
+      if (given === '') return 'Give the path of the file.'
+      const expanded = given === '~' || /^~[\\/]/.test(given) ? join(homedir(), given.slice(2)) : given
+      const base = rt.sessionFolder?.(exec.agent?.session ?? exec.agent) ?? rt.teamFolder?.()
+      if (!isAbsolute(expanded) && base === undefined) return 'Give the full path of the file.'
+      const path = await rt.real(isAbsolute(expanded) ? expanded : resolve(base, expanded))
+      const info = await stat(path).catch(() => undefined)
+      if (info?.isFile() !== true) return `There is no file at ${given}.`
+      if (await rt.inData?.(path)) return 'That file is in the team\'s own data, which is not for sending.'
+      if (info.size === 0) return 'That file is empty.'
+      if (info.size > SEND_FILE_MAX) return `That file is too large: at most ${SEND_FILE_MAX / 1024 / 1024} MB.`
+      return rt.sendFile(id, botId, { path, name: basename(path) })
     },
   }))
 

@@ -987,6 +987,10 @@ export const KO = {
   "Couldn't delete the group": '그룹 채팅을 삭제하지 못했습니다',
   'Posted in': '게시됨:',
   "Couldn't post in the group": '그룹에 글을 올리지 못했습니다',
+  'Texted you: {text}': '메시지를 보냈습니다: {text}',
+  'Sent you a file: {name}': '파일을 보냈습니다: {name}',
+  'Sending a file': '파일을 보내는 중',
+  'Check-in time': '먼저 인사할 시간',
   Read: '읽음',
 
   // Questions

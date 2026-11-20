@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
-import { REPLY_KIND, SOURCE_KIND } from '../constants.js'
+import { isWeekend, REPLY_KIND, SOURCE_KIND } from '../constants.js'
 import { adapters } from './platforms/index.js'
 
 const RECONCILE_MS = 15_000
@@ -20,6 +20,16 @@ const RETRY_MAX_MS = 30_000
 const SEND_ATTEMPTS = 4
 const TYPING_MS = 4_000
 const NUMBERS = /^\s*\d+(\s+\d+)*\s*$/
+// What a check-in may text the user (message_user): a few a day, spaced out, and none at
+// night. `config.proactive` overrides the day's count and the quiet hours.
+const PROACTIVE_PER_DAY = 5
+const PROACTIVE_PER_WEEKEND_DAY = 8
+const PROACTIVE_GAP_MS = 30 * 60_000
+const QUIET_FROM = 23
+const QUIET_TO = 8
+const isQuiet = (hour, from, to) => (from > to ? hour >= from || hour < to : hour >= from && hour < to)
+const dayKey = date => `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
+const clock = hour => `${String(hour).padStart(2, '0')}:00`
 
 // DSH and DS Bot add context to a running turn as user messages: the clock, runtime
 // context, a memory recall. A snapshot joins the turn it was added to and asks nothing
@@ -232,6 +242,7 @@ export function install(rt) {
       data: {
         runtime: data?.runtime !== null && typeof data?.runtime === 'object' ? data.runtime : {},
         cards: data?.cards !== null && typeof data?.cards === 'object' ? data.cards : {},
+        proactive: data?.proactive !== null && typeof data?.proactive === 'object' ? data.proactive : {},
       },
       timer: undefined,
     }
@@ -782,6 +793,10 @@ export function install(rt) {
     }
     const body = String(msg.text ?? '').trim()
     const chat = conn.chats[msg.chat.key]
+    if (chat.kind === 'direct' && chat.senderId !== msg.sender.id) {
+      chat.senderId = msg.sender.id
+      await rt.save()
+    }
     const target = resolveTarget(conn, chat)
     if (/^\/start(?:@\S+)?\s*$/.test(body)) {
       const name = target === undefined ? undefined : targetName(conn, target)
@@ -1153,8 +1168,24 @@ export function install(rt) {
   // fire while a sync is still starting an adapter, and they must see its
   // reserved slots rather than start a second adapter.
   let syncing = Promise.resolve()
+  // Chats from before the sender was kept on the chat: with one paired user and one direct
+  // chat, the chat is that user's. Anything less plain waits for the user's next message.
+  const claimSenders = async () => {
+    if (rt.readOnly() !== undefined) return
+    let changed = false
+    for (const conn of Object.values(connections())) {
+      const direct = Object.values(conn.chats ?? {}).filter(chat => chat.kind === 'direct')
+      const [only, ...more] = conn.paired ?? []
+      if (only === undefined || more.length > 0 || direct.length !== 1 || direct[0].senderId !== undefined) continue
+      direct[0].senderId = only.id
+      changed = true
+    }
+    if (changed) await rt.save()
+  }
+
   const sync = () => {
     const run = syncing.then(async () => {
+      await claimSenders()
       const conns = connections()
       for (const conn of Object.values(conns)) {
         const wants = stopped !== true && adapters[conn.platform] !== undefined && conn.enabled !== false
@@ -1311,6 +1342,7 @@ export function install(rt) {
         conn.paired = [...(conn.paired ?? []), { id: request.id, name: request.name, at: Date.now() }]
         conn.chats ??= {}
         conn.chats[request.chatKey] ??= { kind: request.chatKind, title: request.name, at: Date.now() }
+        if (request.chatKind === 'direct') conn.chats[request.chatKey].senderId = request.id
         await rt.save()
         const chat = conn.chats[request.chatKey]
         const target = resolveTarget(conn, chat)
@@ -1568,11 +1600,104 @@ export function install(rt) {
     }
   }, 'ds-bot: im')
 
+  // ----------------------------------------------------------------- message_user
+  // The one way a Bot starts a message in IM itself. Replies still follow the chat that
+  // asked (see "reply origin"); this is for the turns that have none: a follow-up the Bot
+  // scheduled, work that finished while the user was away.
+  const proactiveLimits = (now) => {
+    const set = rt.config?.proactive ?? {}
+    const hour = value => (Number.isInteger(value) && value >= 0 && value <= 23 ? value : undefined)
+    const count = value => (Number.isInteger(value) && value >= 0 ? value : undefined)
+    const weekday = count(set.perDay)
+    return {
+      perDay: isWeekend(now) ? count(set.perDayWeekend) ?? weekday ?? PROACTIVE_PER_WEEKEND_DAY : weekday ?? PROACTIVE_PER_DAY,
+      from: hour(set.quietFrom) ?? QUIET_FROM,
+      to: hour(set.quietTo) ?? QUIET_TO,
+    }
+  }
+  // The direct chats of paired users that this Bot answers, on connections that are up.
+  const textTargets = (botId) => {
+    const found = []
+    for (const conn of Object.values(connections())) {
+      if (conn.enabled === false || !runners.has(conn.id)) continue
+      for (const [chatKey, chat] of Object.entries(conn.chats ?? {})) {
+        if (chat.kind !== 'direct' || chat.senderId === undefined || !paired(conn, chat.senderId)) continue
+        if (resolveTarget(conn, chat)?.botId === botId) found.push({ conn, chatKey, chat })
+      }
+    }
+    return found
+  }
+  // Why this chat may not get another unasked message now, or undefined when it may.
+  const heldBack = (mark, limits, now) => {
+    const today = mark?.day === dayKey(now) ? mark.count : 0
+    if (today >= limits.perDay) return `You already texted the user ${today} times today, which is the limit. Nothing was sent; it can wait for tomorrow.`
+    if (mark !== undefined && now.getTime() - mark.at < PROACTIVE_GAP_MS) return 'You texted the user a moment ago. Nothing was sent; one message per occasion, and it can wait.'
+    return undefined
+  }
+  // Whether message_user could send for this Bot right now (the check-in asks before it wakes a Bot).
+  const textUserOpen = async (botId) => {
+    const now = new Date()
+    const limits = proactiveLimits(now)
+    if (limits.perDay === 0 || isQuiet(now.getHours(), limits.from, limits.to)) return false
+    for (const target of textTargets(botId)) {
+      const book = (await runtimeOf(target.conn.id)).data.proactive
+      if (heldBack(book?.[target.chatKey], limits, now) === undefined) return true
+    }
+    return false
+  }
+  // The text of message_user's result: what happened to a message a Bot wants to send.
+  const textUser = async (sessionId, botId, body) => {
+    if (originOf(sessionId) !== undefined) return 'This turn already answers the user in their chat app: write it as your reply instead.'
+    const targets = textTargets(botId)
+    if (targets.length === 0) return 'The user has no chat app connected to you, so there is nowhere to send this. Tell them in your reply here instead.'
+    // Only a check-in is held to the limits: a follow-up the Bot scheduled, or work it
+    // finished, is something the user asked for.
+    if (rt.inCheckIn?.(sessionId) !== true) {
+      for (const target of targets) sendTo(target.conn, target.chatKey, { key: target.chatKey, kind: target.chat.kind, title: target.chat.title }, body)
+      return 'Sent. The user may answer in the chat app; that arrives as their next message here.'
+    }
+    const now = new Date()
+    const limits = proactiveLimits(now)
+    if (limits.perDay === 0) return 'Texting the user unasked is turned off.'
+    if (isQuiet(now.getHours(), limits.from, limits.to)) {
+      return `It is quiet hours (${clock(limits.from)}-${clock(limits.to)} on the user's computer), so nothing was sent. If it still matters in the morning, schedule it for after ${clock(limits.to)} and decide then.`
+    }
+    const day = dayKey(now)
+    let sent = 0
+    let held
+    for (const target of targets) {
+      const book = ((await runtimeOf(target.conn.id)).data.proactive ??= {})
+      const mark = book[target.chatKey]
+      const why = heldBack(mark, limits, now)
+      if (why !== undefined) { held = why; continue }
+      book[target.chatKey] = { day, count: (mark?.day === day ? mark.count : 0) + 1, at: now.getTime() }
+      scheduleWrite(target.conn.id)
+      sendTo(target.conn, target.chatKey, { key: target.chatKey, kind: target.chat.kind, title: target.chat.title }, body)
+      sent += 1
+    }
+    return sent > 0 ? 'Sent. The user may answer in the chat app; that arrives as their next message here.' : held
+  }
+
+  // send_file: a file or picture to the user's chat app. In a turn a chat asked for it goes
+  // back to that chat; otherwise to the Bot's paired direct chats, as message_user does.
+  const sendFile = (sessionId, botId, file) => {
+    if (rt.inCheckIn?.(sessionId) === true) return 'Files are not sent in a check-in. Text the user instead, or wait until they write.'
+    const origin = originOf(sessionId)
+    const targets = origin !== undefined ? [{ conn: origin.conn, chatKey: origin.chatKey, chat: origin.chat }] : textTargets(botId)
+    if (targets.length === 0) return 'The user has no chat app connected to you, so there is nowhere to send this. Tell them where the file is on their computer instead.'
+    const capable = targets.filter(target => adapters[target.conn.platform]?.media === true)
+    if (capable.length === 0) return 'This chat app cannot receive files yet. Tell the user where the file is on their computer instead.'
+    for (const target of capable) {
+      enqueue(target.conn, target.chatKey, { chat: { key: target.chatKey, kind: target.chat.kind, title: target.chat.title }, text: '', media: file })
+    }
+    return `Sent ${file.name}. The user may answer in the chat app; that arrives as their next message here.`
+  }
+
   const imView = () => ({ connections: Object.values(connections()).map(viewOf), platforms: IM_PLATFORMS.filter(platform => adaptersFor().includes(platform.id)).map(platform => platform.id) })
   const imStatusView = () => Object.fromEntries([...new Set([...statuses.keys(), ...sendStatuses.keys()])].map((id) => {
     const status = combinedStatus(id)
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, holdImOrigin, peekImOrigin, dropImOrigin })
+  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, holdImOrigin, peekImOrigin, dropImOrigin, textUser, textUserOpen, sendFile })
 }

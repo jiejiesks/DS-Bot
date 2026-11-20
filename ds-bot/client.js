@@ -1097,6 +1097,10 @@ var JA = {
   "Couldn't delete the group": "グループを削除できませんでした",
   "Posted in": "投稿先:",
   "Couldn't post in the group": "グループに投稿できませんでした",
+  "Texted you: {text}": "メッセージを送りました：{text}",
+  "Sent you a file: {name}": "ファイルを送りました：{name}",
+  "Sending a file": "ファイルを送信中",
+  "Check-in time": "声かけの時間",
   "Read": "読み取り済み",
   "Your own answer": "自由入力の回答",
   "Type your own answer": "回答を自由入力",
@@ -3543,6 +3547,10 @@ var KO = {
   "Couldn't delete the group": "그룹 채팅을 삭제하지 못했습니다",
   "Posted in": "게시됨:",
   "Couldn't post in the group": "그룹에 글을 올리지 못했습니다",
+  "Texted you: {text}": "메시지를 보냈습니다: {text}",
+  "Sent you a file: {name}": "파일을 보냈습니다: {name}",
+  "Sending a file": "파일을 보내는 중",
+  "Check-in time": "먼저 인사할 시간",
   Read: "읽음",
   // Questions
   "Your own answer": "직접 입력한 답변",
@@ -6004,6 +6012,10 @@ var ES = {
   "Couldn't delete the group": "No se pudo eliminar el grupo",
   "Posted in": "Publicado en",
   "Couldn't post in the group": "No se pudo publicar en el grupo",
+  "Texted you: {text}": "Te envió un mensaje: {text}",
+  "Sent you a file: {name}": "Te envió un archivo: {name}",
+  "Sending a file": "Enviando un archivo",
+  "Check-in time": "Hora de saludar",
   Read: "Leído",
   // Questions
   "Your own answer": "Tu propia respuesta",
@@ -8435,6 +8447,10 @@ var FR = {
   "Couldn't delete the group": "Impossible de supprimer le groupe",
   "Posted in": "Publié dans",
   "Couldn't post in the group": "Impossible de publier dans le groupe",
+  "Texted you: {text}": "Message envoyé : {text}",
+  "Sent you a file: {name}": "Fichier envoyé : {name}",
+  "Sending a file": "Envoi du fichier",
+  "Check-in time": "Heure du message",
   "Read": "Lu",
   "Your own answer": "Votre propre réponse",
   "Type your own answer": "Saisissez votre propre réponse",
@@ -10881,6 +10897,10 @@ var DE = {
   "Couldn't delete the group": "Gruppenchat konnte nicht gelöscht werden",
   "Posted in": "Veröffentlicht in",
   "Couldn't post in the group": "Beitrag in der Gruppe fehlgeschlagen",
+  "Texted you: {text}": "Dir geschrieben: {text}",
+  "Sent you a file: {name}": "Dir eine Datei geschickt: {name}",
+  "Sending a file": "Datei wird gesendet",
+  "Check-in time": "Zeit für eine Meldung",
   Read: "Gelesen",
   // Questions
   "Your own answer": "Eigene Antwort",
@@ -13336,6 +13356,10 @@ var ZH = {
   "Deleted group": "已删除群聊",
   "Couldn't delete the group": "没能删除群聊",
   "Posted in": "已发到",
+  "Texted you: {text}": "已发给你：{text}",
+  "Sent you a file: {name}": "已发给你文件：{name}",
+  "Sending a file": "正在发送文件",
+  "Check-in time": "主动问候时间到",
   "Couldn't post in the group": "没能在群里发言",
   Read: "已读取",
   // Questions
@@ -28759,6 +28783,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
       if (source.role === "report") {
         return (0, import_react34.createElement)(GroupEvent, { prefix: t("Replies from"), room: roster.roomsById[source.roomId], name: t("a group chat"), roster, actions });
       }
+      if (source.role === "checkin") return (0, import_react34.createElement)("div", { className: "bt-event" }, t("Check-in time"));
       if (source.role === "resume" || source.resumed === true) return (0, import_react34.createElement)("div", { className: "bt-event" }, t("Picked up its work after a restart"));
       if (source.role === "retry" || source.retried === true) return (0, import_react34.createElement)("div", { className: "bt-event" }, t("Asked to make the tool call it wrote as text"));
       if (source.role === "continue") return (0, import_react34.createElement)("div", { className: "bt-event" }, t("Went on after the failed turn"));
@@ -28905,6 +28930,8 @@ function toolActivity(name, arg, findBot, self) {
       const target = findBot(arg("to"));
       return { label: target ? t("Asking {name}", { name: target.name }) : t("Asking another Bot"), state: "sending" };
     }
+    case "send_file":
+      return { label: t("Sending a file"), state: "sending" };
     case "stop_bot": {
       const target = findBot(arg("bot"));
       return { label: target ? t("Stopping {name}", { name: target.name }) : t("Stopping another Bot"), state: "sending" };
@@ -29154,7 +29181,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
   );
 }
 var isComputerCall = (name) => name === "cua" || name?.startsWith("cua_driver_native__") === true;
-var DRAWN = /* @__PURE__ */ new Set(["message_bot", "stop_bot", "create_bot", "update_bot", "group_relay", "create_group", "update_group", "delete_group", "post_to_group", "ask_user", "request_secret", "request_connector", "mail_send", "ask_user_question", "show_view", "browser_handoff", "read_group_chat", "remember", "forget"]);
+var DRAWN = /* @__PURE__ */ new Set(["message_bot", "stop_bot", "create_bot", "update_bot", "group_relay", "create_group", "update_group", "delete_group", "post_to_group", "ask_user", "request_secret", "request_connector", "mail_send", "ask_user_question", "show_view", "browser_handoff", "read_group_chat", "remember", "forget", "message_user", "send_file"]);
 var CARDS = /* @__PURE__ */ new Set(["ask_user", "request_secret", "request_connector", "mail_send", "show_view", "browser_handoff", "computer_handoff"]);
 function callTree(root) {
   const calls = [];
@@ -29188,6 +29215,15 @@ function renderCall(call2, { sessionId, roster, actions, useUi, useWork, findBot
       const target = findBot(arg("to")) ?? { name: arg("to") ?? "…", color: "gray" };
       if (done && call2.isError) return (0, import_react34.createElement)("div", { className: "bt-event" }, t("Couldn't message {name}", { name: target.name }));
       return (0, import_react34.createElement)(EventLine, { prefix: t("Messaged"), bots: [target], onOpen: (bot) => bot.id && actions.openExchange(self?.id ?? sessionId, bot.id), whole: true });
+    }
+    case "message_user": {
+      if (!done || call2.isError || !contentText(call2.content).startsWith("Sent")) return (0, import_react34.createElement)(CellEmpty);
+      return (0, import_react34.createElement)("div", { className: "bt-event", title: arg("text") }, t("Texted you: {text}", { text: arg("text") ?? "" }));
+    }
+    case "send_file": {
+      if (!done || call2.isError || !contentText(call2.content).startsWith("Sent")) return (0, import_react34.createElement)(CellEmpty);
+      const name = (arg("path") ?? "").split(/[\\/]/).pop();
+      return (0, import_react34.createElement)("div", { className: "bt-event", title: arg("path") }, t("Sent you a file: {name}", { name }));
     }
     case "stop_bot": {
       const target = findBot(arg("bot")) ?? { name: arg("bot") ?? "…", color: "gray" };

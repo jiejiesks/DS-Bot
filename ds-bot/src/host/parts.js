@@ -1920,7 +1920,7 @@ export function install(rt) {
     create_group: 'Creating a group', update_group: 'Updating the group',
     delete_group: 'Deleting the group', post_to_group: 'Posting in the group',
     list_bots: 'Checking the team', read_group_chat: 'Reading a group chat',
-    read_own_chat: 'Looking back through the chat',
+    read_own_chat: 'Looking back through the chat', message_user: 'Texting the user', send_file: 'Sending a file',
     remember: 'Saving to memory', forget: 'Updating memory', recall: 'Checking memory',
   }
   const toolLabel = name => STEP_LABELS[name] ?? TOOL_PHRASES.find(([pattern]) => pattern.test(name))?.[1]
