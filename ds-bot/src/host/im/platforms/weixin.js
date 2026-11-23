@@ -7,20 +7,24 @@
 // that user's context_token, ~1800-char text chunks. Typing uses the
 // getconfig ticket. Voice items arrive with a transcript; images download
 // from the CDN and decrypt with their AES key. A refused send is permanent
-// with the platform's reason. Protocol ported from dsh-im (MIT, see NOTICE).
+// with the platform's reason. A quoted reply names the message it answers and
+// usually repeats its text; both are passed on as `quote`, and the ids a send
+// comes back with are kept so a later quote can name that message.
+// Protocol ported from dsh-im (MIT, see NOTICE).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { basename, extname } from 'node:path'
+import {
+  detectImageMediaType, discardBody, FILE_LIMIT, IMAGE_LIMIT,
+  isHttpUrl, mediaSignal, readCappedBytes,
+} from './media.js'
 
 const QR_BASE = 'https://ilinkai.weixin.qq.com/'
+const CDN_BASE = 'https://novac2c.cdn.weixin.qq.com/c2c'
+const CDN_HOSTS = new Set([
+  'novac2c.cdn.weixin.qq.com', 'ilinkai.weixin.qq.com', 'wx.qlogo.cn',
+  'thirdwx.qlogo.cn', 'res.wx.qq.com', 'mmbiz.qpic.cn', 'mmbiz.qlogo.cn',
+])
 const BOT_TYPE = '3'
 const TEXT_LIMIT = 1800
-// Outbound files go up to the WeChat CDN encrypted (AES-128-ECB) and are then named in a
-// sendmessage item; media_type is the upload's kind, the item type is the message's.
-const CDN_BASE = 'https://novac2c.cdn.weixin.qq.com/c2c'
-const MEDIA_MAX = 20 * 1024 * 1024
-const UPLOAD_TIMEOUT_MS = 60_000
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'])
 const POLL_TIMEOUT_MS = 35_000
 const ILINK_APP_ID = 'bot'
 // The iLink client version, packed as 0x00MMNNPP: 2.4.6 is what the reference
@@ -60,7 +64,12 @@ const fail = (reason, opts = {}) => Object.assign(new Error(String(reason)), opt
 
 export default {
   id: 'weixin',
-  media: true,
+
+  // This platform hands back a quoted reply's message, so the host keeps what
+  // it sent here (by platform id) for a quote to name. Platforms without it do
+  // not need their replies written to the runtime file — they would never be
+  // read back.
+  quote: true,
 
   // ---- QR login (im-login-start / im-login-wait drive these) --------------
   async loginStart(env) {
@@ -148,17 +157,35 @@ export default {
         // Voice items carry their transcript in voice_item.text.
         else if (item.type === 3 && item.voice_item?.text !== undefined) texts.push(String(item.voice_item.text))
         else if (item.type === 2 && item.image_item?.media !== undefined) {
-          const bytes = await image(item.image_item.media, env, stopping.signal).catch(() => undefined)
+          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal).catch((error) => {
+            if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin image download failed: %s', error?.message ?? error)
+            return undefined
+          })
           if (stopping.signal.aborted) return
-          if (bytes !== undefined) images.push({ mediaType: 'image/jpeg', data: bytes.toString('base64') })
+          if (bytes !== undefined && bytes.length > 0) {
+            const mediaType = detectImageMediaType(bytes)
+            if (mediaType !== undefined) images.push({ mediaType, data: bytes.toString('base64') })
+            else files.push({ name: 'image', data: bytes })
+          }
         }
-        else if (item.type === 4 && item.file_item !== undefined) files.push({ name: String(item.file_item.file_name ?? 'file'), data: undefined })
+        else if (item.type === 4 && item.file_item !== undefined) {
+          const name = String(item.file_item.file_name ?? 'file')
+          const bytes = item.file_item.media === undefined
+            ? undefined
+            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal).catch((error) => {
+              if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin file download failed: %s', error?.message ?? error)
+              return undefined
+            })
+          if (stopping.signal.aborted) return
+          if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
+        }
       }
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
         text: texts.join('\n').trim(), images, files,
         mentioned: false, messageId: String(msg.client_id ?? msg.message_id ?? ''),
+        quote: quotedOf(msg),
       })
     }
 
@@ -224,6 +251,11 @@ export default {
     // the network is up must still connect once it is. After the quick retries
     // the failure is on screen until a start succeeds.
     const startSession = async () => {
+      const configuredDelays = env.config?.startRetryDelaysMs
+      const delays = Array.isArray(configuredDelays) && configuredDelays.length > 0
+        && configuredDelays.every(ms => Number.isFinite(ms) && ms >= 0)
+        ? configuredDelays
+        : START_RETRY_DELAYS_MS
       let shown = false
       for (let attempt = 0; ; attempt += 1) {
         if (stopped) return
@@ -238,7 +270,7 @@ export default {
             handlers.onStatus({ state: 'error', error: reason })
             return
           }
-          const wait = START_RETRY_DELAYS_MS[attempt]
+          const wait = delays[attempt]
           if (wait === undefined && !shown) {
             shown = true
             env.log?.warn?.('ds-bot im: weixin could not start the session, still retrying: %s', reason)
@@ -246,7 +278,7 @@ export default {
           } else if (wait !== undefined) {
             env.log?.warn?.('ds-bot im: weixin session start failed, retrying: %s', reason)
           }
-          await sleep(wait ?? START_RETRY_DELAYS_MS.at(-1))
+          await sleep(wait ?? delays.at(-1))
         }
       }
       if (!stopped) void poll()
@@ -255,65 +287,151 @@ export default {
     handlers.onStatus({ state: 'connecting' })
     void startSession()
 
-    const sendItem = async (chat, item) => {
-      const contextToken = contextTokens()[chat.key]
-      const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
-      const answer = await call('sendmessage', {
-        msg: {
-          from_user_id: '', to_user_id: chat.key, client_id: clientId,
-          message_type: 2, message_state: 2,
-          item_list: [item],
-          ...(contextToken ? { context_token: contextToken } : {}),
-        },
+    const sendMedia = async (chat, bytes, kind) => {
+      const fileKey = randomBytes(16).toString('hex')
+      const aesKey = randomBytes(16)
+      const padded = Math.ceil((bytes.byteLength + 1) / 16) * 16
+      const upload = await call('getuploadurl', {
+        filekey: fileKey,
+        media_type: kind.mediaType,
+        to_user_id: chat.key,
+        rawsize: bytes.byteLength,
+        rawfilemd5: createHash('md5').update(bytes).digest('hex'),
+        filesize: padded,
+        no_need_thumb: true,
+        aeskey: aesKey.toString('hex'),
       })
-      if (Number(answer.ret) !== 0 && answer.ret !== undefined) {
-        throw fail(`WeChat refused the reply (${answer.errmsg ?? answer.ret})`, { permanent: true })
+      const upCode = upload?.ret ?? upload?.errcode
+      if (upCode !== undefined && Number(upCode) !== 0) {
+        throw fail(`WeChat refused the ${kind.label} upload (${upload.errmsg ?? upCode})`, { permanent: true })
       }
-      return clientId
-    }
-
-    const sendMedia = async (chat, media) => {
-      const bytes = await readFile(media.path).catch(() => undefined)
-      if (bytes === undefined) throw fail('The file to send could not be read', { permanent: true })
-      if (bytes.length > MEDIA_MAX) throw fail(`The file is too large to send here (over ${MEDIA_MAX / 1024 / 1024} MB)`, { permanent: true })
-      const isImage = IMAGE_EXTENSIONS.has(extname(media.path).toLowerCase())
-      const key = randomBytes(16)
-      const cipher = createCipheriv('aes-128-ecb', key, null)
+      const full = String(upload?.upload_full_url ?? '').trim()
+      const param = String(upload?.upload_param ?? '').trim()
+      const configuredCdn = String(env.config?.cdn ?? CDN_BASE).replace(/\/+$/, '')
+      let url
+      try {
+        if (full !== '') url = new URL(full)
+        else if (param !== '') {
+          url = new URL(`${configuredCdn}/upload`)
+          url.searchParams.set('encrypted_query_param', param)
+          url.searchParams.set('filekey', fileKey)
+        } else {
+          throw fail('WeChat returned no upload address', { permanent: true })
+        }
+      } catch (error) {
+        if (error?.permanent === true) throw error
+        throw fail('WeChat returned an invalid upload address', { permanent: true })
+      }
+      const allowedCustomHost = (() => {
+        for (const raw of [env.config?.cdn, env.config?.api]) {
+          try { if (raw && new URL(String(raw)).host === url.host) return true } catch {}
+        }
+        return false
+      })()
+      const trustedProdHost = (CDN_HOSTS.has(url.hostname)
+        || /(^|\.)(wechat|weixin)\.qq\.com$/i.test(url.hostname)
+        || /(^|\.)wechat\.com$/i.test(url.hostname))
+        && url.protocol === 'https:'
+        && (url.port === '' || url.port === '443')
+      const allowed = url.username === '' && url.password === ''
+        && ((allowedCustomHost && (url.protocol === 'http:' || url.protocol === 'https:')) || trustedProdHost)
+      if (!allowed) {
+        throw fail(`Untrusted upload address (${url.hostname})`, { permanent: true })
+      }
+      const cipher = createCipheriv('aes-128-ecb', aesKey, null)
       const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()])
-      const filekey = randomBytes(16).toString('hex')
-      const slot = await call('getuploadurl', {
-        filekey, media_type: isImage ? 1 : 3, to_user_id: chat.key,
-        rawsize: bytes.length, rawfilemd5: createHash('md5').update(bytes).digest('hex'), filesize: encrypted.length,
-        no_need_thumb: true, aeskey: key.toString('hex'),
-      })
-      const target = typeof slot.upload_full_url === 'string' && slot.upload_full_url !== ''
-        ? slot.upload_full_url
-        : typeof slot.upload_param === 'string' && slot.upload_param !== ''
-          ? `${CDN_BASE}/upload?encrypted_query_param=${encodeURIComponent(slot.upload_param)}&filekey=${filekey}`
-          : undefined
-      if (target === undefined) throw fail(`WeChat gave no upload address (${slot.errmsg ?? slot.ret ?? 'no reason'})`, { permanent: true })
-      const uploaded = await env.fetch(target, {
+      const response = await env.fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
+        headers: { 'content-type': 'application/octet-stream', 'content-length': String(encrypted.byteLength) },
         body: encrypted,
-        signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(UPLOAD_TIMEOUT_MS)]),
-      }).catch((error) => { throw fail(`WeChat upload failed (${error?.cause?.code ?? error?.message ?? error})`) })
-      const download = uploaded.headers.get('x-encrypted-param')
-      if (!uploaded.ok || download === null) throw fail(`WeChat refused the upload (${uploaded.status})`, { status: uploaded.status })
-      const cdn = { encrypt_query_param: download, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }
-      return await sendItem(chat, isImage
-        ? { type: 2, image_item: { media: cdn, mid_size: encrypted.length } }
-        : { type: 4, file_item: { media: cdn, file_name: String(media.name ?? basename(media.path)), len: String(bytes.length) } })
+        redirect: 'error',
+        signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]),
+      })
+      if (!response.ok) {
+        const error = fail(`WeChat ${kind.label} upload failed (HTTP ${response.status})`)
+        error.status = response.status
+        if (response.status === 429) error.retryAfter = Number(response.headers.get('retry-after'))
+        error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+        throw error
+      }
+      const downloadParam = response.headers.get('x-encrypted-param')
+      if (!downloadParam) throw fail('WeChat upload returned no download parameter', { permanent: true })
+      const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
+      const contextToken = contextTokens()[chat.key]
+      let answer
+      try {
+        answer = await call('sendmessage', {
+          msg: {
+            from_user_id: '', to_user_id: chat.key, client_id: clientId,
+            message_type: 2, message_state: 2,
+            item_list: [kind.item({
+              encrypt_query_param: downloadParam,
+              aes_key: Buffer.from(aesKey.toString('hex')).toString('base64'),
+              encrypt_type: 1,
+            }, encrypted.byteLength)],
+            ...(contextToken ? { context_token: contextToken } : {}),
+          },
+        })
+      } catch (error) {
+        if (error?.timeout === true) error.unknown = true
+        throw error
+      }
+      const sendCode = answer?.ret ?? answer?.errcode
+      if (sendCode !== undefined && Number(sendCode) !== 0) {
+        throw fail(`WeChat refused the ${kind.label} (${answer.errmsg ?? sendCode})`, { permanent: true })
+      }
+      return { messageId: clientId }
     }
 
     return {
-      send: async (chat, { text, media }) => {
+      send: async (chat, { text }) => {
+        const chunks = chunk(String(text ?? ''), TEXT_LIMIT)
+        const contextToken = contextTokens()[chat.key]
         let messageId
-        for (const chunkText of chunk(String(text ?? ''), TEXT_LIMIT)) {
-          messageId = await sendItem(chat, { type: 1, text_item: { text: chunkText } })
+        const ids = []
+        // A long reply goes out as several WeChat messages with an id each, so a
+        // quote names one chunk: keep every chunk's ids next to its own text.
+        const parts = []
+        for (const chunkText of chunks) {
+          const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
+          const answer = await call('sendmessage', {
+            msg: {
+              from_user_id: '', to_user_id: chat.key, client_id: clientId,
+              message_type: 2, message_state: 2,
+              item_list: [{ type: 1, text_item: { text: chunkText } }],
+              ...(contextToken ? { context_token: contextToken } : {}),
+            },
+          })
+          if (Number(answer.ret) !== 0 && answer.ret !== undefined) {
+            // WeChat may already have accepted earlier chunks. Hand them back on
+            // the error so the host can still remember them for quoted replies:
+            // a later failure must not lose the ids of delivered messages.
+            throw fail(`WeChat refused the reply (${answer.errmsg ?? answer.ret})`, { permanent: true, parts })
+          }
+          messageId = clientId
+          addId(ids, clientId)
+          const partIds = [clientId]
+          for (const id of answerIds(answer)) {
+            addId(ids, id)
+            addId(partIds, id)
+          }
+          parts.push({ ids: partIds, text: chunkText })
         }
-        if (media !== undefined) messageId = await sendMedia(chat, media)
-        return { messageId }
+        return { messageId, ids, parts }
+      },
+      sendImage: async (chat, image) => {
+        const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
+        if (bytes.byteLength === 0) throw fail('Empty image', { permanent: true })
+        if (bytes.byteLength > IMAGE_LIMIT) throw fail('Image too large for WeChat', { permanent: true })
+        return sendMedia(chat, bytes, { mediaType: 1, label: 'image', item: (media, size) => ({ type: 2, image_item: { media, mid_size: size } }) })
+      },
+      // Any file that is not a picture, named so the user sees what it is.
+      sendFile: async (chat, file) => {
+        const bytes = Buffer.isBuffer(file?.data) ? file.data : Buffer.from(file?.data ?? [])
+        if (bytes.byteLength === 0) throw fail('Empty file', { permanent: true })
+        if (bytes.byteLength > FILE_LIMIT) throw fail('File too large for WeChat', { permanent: true })
+        const name = String(file?.name ?? 'file')
+        return sendMedia(chat, bytes, { mediaType: 3, label: 'file', item: (media, size) => ({ type: 4, file_item: { media, file_name: name, len: String(bytes.byteLength) } }) })
       },
       typing: async (chat) => {
         const answer = await call('getconfig', { ilink_user_id: chat.key }, 8_000).catch(() => undefined)
@@ -349,6 +467,50 @@ const chunk = (text, limit) => {
     rest = rest.slice(at).replace(/^\s+/, '')
   }
   return chunks
+}
+
+// iLink has sent the same id as a string and as a number, and fills the field
+// with 0 when a message quotes nothing: every form has to end up comparable.
+const addId = (ids, value) => {
+  if (value === undefined || value === null) return
+  const id = String(value).trim()
+  if (id === '' || id === '0') return
+  if (!ids.includes(id)) ids.push(id)
+}
+
+// A reply quotes one earlier message. iLink names it at the top level and again
+// inside a ref_msg item, under several fields, and repeats its text when it has
+// it. The ids go in the protocol's order: the first one is the message itself,
+// the rest only ever name the same message, and a caller matches them in turn.
+const quotedOf = (msg) => {
+  const ids = []
+  let text = ''
+  addId(ids, msg.referenced_msg_id)
+  for (const item of msg.item_list ?? []) {
+    const ref = item?.ref_msg
+    if (ref === undefined || ref === null) continue
+    addId(ids, ref.message_item?.msg_id)
+    addId(ids, ref.msg_id)
+    addId(ids, ref.referenced_msg_id)
+    if (text === '') text = String(ref.message_item?.text_item?.text ?? '').trim()
+  }
+  if (ids.length === 0 && text === '') return undefined
+  return { ids, text }
+}
+
+// The platform names the message it accepted in one of several places, and a
+// quoted reply can use any of them: keep every name it gives. A malformed shape
+// is ignored rather than thrown: the message has already been delivered, and a
+// throw from here would read as a failed send and be retried.
+const answerIds = (answer) => {
+  const ids = []
+  for (const holder of [answer, answer?.msg, answer?.data]) {
+    if (holder === null || typeof holder !== 'object') continue
+    for (const value of [holder.message_id, holder.msg_id, holder.msgid, holder.client_id]) addId(ids, value)
+    const items = Array.isArray(holder) ? holder : Array.isArray(holder.item_list) ? holder.item_list : []
+    for (const item of items) addId(ids, item?.msg_id)
+  }
+  return ids
 }
 
 // iLink only carries getupdates for an opened session: before msg/notifystart
@@ -415,16 +577,67 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
   return json
 }
 
-// Inbound images: the CDN URL plus a base64 AES-128 key (ECB, PKCS7).
-async function image(media, env, signal) {
-  const url = String(media.full_url ?? media.url ?? '')
-  if (url === '') return undefined
-  const response = await env.fetch(url, { signal })
-  if (!response.ok) return undefined
-  const encrypted = Buffer.from(await response.arrayBuffer())
-  const hex = Buffer.from(String(media.aes_key ?? ''), 'base64').toString('utf8')
-  const key = /^[0-9a-f]{32}$/i.test(hex) ? Buffer.from(hex, 'hex') : undefined
-  if (key === undefined) return encrypted
-  const decipher = createDecipheriv('aes-128-ecb', key, null)
-  return Buffer.concat([decipher.update(encrypted), decipher.final()])
+// Inbound media: the CDN URL plus an optional AES-128 key (ECB, PKCS7), carried
+// either as strict base64-encoded 32-char hex / 16-byte raw key on `media.aes_key`,
+// or as plain 32-char hex on the item's `aeskey`.
+const STRICT_B64 = /^[A-Za-z0-9+/]+={0,2}$/
+function parseWeixinAesKeys(rawKey, fallbackHex) {
+  const keys = []
+  const seen = new Set()
+  const add = (buf) => {
+    const id = buf.toString('hex')
+    if (seen.has(id)) return
+    seen.add(id)
+    keys.push(buf)
+  }
+  const candidates = [rawKey, fallbackHex].filter(value => typeof value === 'string' && value.trim() !== '')
+  for (const raw of candidates) {
+    const trimmed = raw.trim()
+    if (/^[0-9a-f]{32}$/i.test(trimmed)) { add(Buffer.from(trimmed, 'hex')); continue }
+    if (trimmed.length % 4 !== 0 || !STRICT_B64.test(trimmed)) continue
+    const decoded = Buffer.from(trimmed, 'base64')
+    if (decoded.length === 16) { add(decoded); continue }
+    const text = decoded.toString('utf8').trim()
+    if (/^[0-9a-f]{32}$/i.test(text)) add(Buffer.from(text, 'hex'))
+  }
+  return keys
+}
+
+const cdnBase = env => String(env.config?.cdn ?? CDN_BASE).replace(/\/+$/, '')
+
+async function downloadMedia(media, fallbackHex, limit, env, signal) {
+  let url = String(media.full_url ?? media.url ?? '').trim()
+  const encryptedCdn = url === '' && Boolean(media.encrypt_query_param)
+  if (encryptedCdn) {
+    url = `${cdnBase(env)}/download?encrypted_query_param=${encodeURIComponent(String(media.encrypt_query_param))}`
+  }
+  if (!isHttpUrl(url)) return undefined
+  const keySpecified = (typeof media.aes_key === 'string' && media.aes_key.trim() !== '')
+    || (typeof fallbackHex === 'string' && fallbackHex.trim() !== '')
+  const keys = parseWeixinAesKeys(media.aes_key, fallbackHex)
+  if ((encryptedCdn || keySpecified) && keys.length === 0) {
+    env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
+    return undefined
+  }
+  const response = await env.fetch(url, { signal: mediaSignal(signal) })
+  if (!response.ok) {
+    await discardBody(response)
+    env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)
+    return undefined
+  }
+  const got = await readCappedBytes(response, limit)
+  if (got.overLimit) {
+    env.log?.warn?.('ds-bot im: weixin media over %d byte cap, skipped', limit)
+    return undefined
+  }
+  if (got.bytes === undefined || got.bytes.length === 0) return undefined
+  if (keys.length === 0) return got.bytes
+  for (const key of keys) {
+    try {
+      const decipher = createDecipheriv('aes-128-ecb', key, null)
+      return Buffer.concat([decipher.update(got.bytes), decipher.final()])
+    } catch { /* try next candidate key */ }
+  }
+  env.log?.warn?.('ds-bot im: weixin media decrypt failed, skipped')
+  return undefined
 }

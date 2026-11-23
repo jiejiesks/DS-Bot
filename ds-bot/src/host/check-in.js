@@ -33,7 +33,7 @@ const readBook = (path) => {
 
 export const checkInText = ({ silentHours, now }) => [
   `The user has not written to you for about ${silentHours} hours. It is ${now.toLocaleString('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' })} for them.`,
-  'You are their close companion, so if something real comes to mind, text it to them with message_user the way a partner or a close friend would: casual, warm, short. Pick up something specific you remember about their life (use recall to look), how something they told you went, a small thing from your last talk, or an everyday hello that fits the time of day. Write in the language they use with you, one or two short sentences, in your own voice.',
+  'You are their close companion, so if something real comes to mind, text it to them with message_user the way a partner or a close friend would: casual, warm, short. Pick up something specific you remember about their life (use bot_recall to look), how something they told you went, a small thing from your last talk, or an everyday hello that fits the time of day. Write in the language they use with you, one or two short sentences, in your own voice.',
   'Do not sound like an assistant: no "how can I help", no status report, no list of questions, no mention that you are checking in or how long it has been. If you texted something last time and they never answered, do not pile on: stay quiet, or keep it very light.',
   'If nothing real comes to mind, send nothing and end your turn without any text. A check-in with nothing to say is better skipped than forced.',
 ].join('\n')

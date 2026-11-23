@@ -13,7 +13,7 @@ Call list_secrets. When FISH_AUDIO_API_KEY is there and you may use it, use it a
 
 ## 2. Pick the voice
 
-Your voice is a Fish Audio model id (`reference_id`, a 32-character hex string). Look for it in your instructions or with recall. When you have none, leave `reference_id` out: Fish then uses its default voice. When the user names a voice or gives a link such as `fish.audio/m/<id>`, the id is the last part of the link; remember it with the memory tools for next time.
+Your voice is a Fish Audio model id (`reference_id`, a 32-character hex string). Look for it in your instructions or with bot_recall. When you have none, leave `reference_id` out: Fish then uses its default voice. When the user names a voice or gives a link such as `fish.audio/m/<id>`, the id is the last part of the link; remember it with the memory tools for next time.
 
 ## 3. Write what you say
 
