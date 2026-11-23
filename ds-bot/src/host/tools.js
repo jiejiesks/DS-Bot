@@ -998,7 +998,7 @@ export function install(rt) {
   // message: the chat app only carries text in a reply, so a file has to be sent on its own.
   rt.teamTools.push(defineTool({
     name: 'send_file',
-    description: 'Send the user a file or picture in their chat app (IM), such as a picture you made or an audio file. Pass the path of a file in your folder (a full path, or one relative to your working folder). Pictures arrive as pictures, anything else as a file. It goes to the chat that asked, or to the user\'s chat app when nobody asked. Write what the file is in your reply; a path in a chat message is not a link there.',
+    description: 'Send the user a file or picture in their chat app (IM), such as a picture you made or an audio file. Pass the path of a file in your folder (a full path, or one relative to your working folder). Pictures arrive as pictures, anything else as a file. To put a picture inside your reply text, write a Markdown image instead. It goes to the chat that asked, or to the user\'s chat app when nobody asked. Write what the file is in your reply; a path in a chat message is not a link there.',
     parameters: {
       path: { type: 'string', required: true, description: 'Full path of the file, or one relative to your working folder; at most 20 MB' },
     },
